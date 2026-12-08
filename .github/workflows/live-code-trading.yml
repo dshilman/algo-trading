@@ -1,0 +1,59 @@
+name: LIVE-TRADING-EC2-DEPLOY
+
+on:
+  pull_request:
+    branches:
+      - live
+    paths:
+      - '*code/trading/*'
+  push:
+    branches:
+      - live
+    paths:
+      - '*code/trading/*'
+  
+jobs:
+  deploy:
+    name: Deploy to EC2 on live branch push
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout the files
+        uses: actions/checkout@v2
+
+      - name: Create OANDA Config
+        run: |          
+          cat << EOF > config/oanda.cfg
+          ${{ secrets.OANDA_CONFIG_LIVE }}
+          EOF
+
+      - name: Deploy to live trading server
+        uses: easingthemes/ssh-deploy@main
+        with:
+          SSH_PRIVATE_KEY: ${{ secrets.SSH_PRIVATE_KEY }}
+          REMOTE_USER: ${{ secrets.REMOTE_USER }}
+          REMOTE_HOST: ${{ vars.LIVE_REMOTE_HOST }}
+          TARGET: ${{ vars.TARGET }}
+
+      - name: Restart Trading
+        uses: appleboy/ssh-action@v1.2.2
+        with:
+          host: ${{ vars.LIVE_REMOTE_HOST }}
+          username: ${{ secrets.REMOTE_USER }}
+          key: ${{ secrets.SSH_PRIVATE_KEY }}
+          port: 22
+          script: |            
+            cd ${{ vars.TARGET }}
+            nohup ./restart_trading.sh >> restart_trading.log 2>&1 &
+
+      - name: Update Crontab on Remote Server
+        uses: appleboy/ssh-action@v1.2.2
+        with:
+          host: ${{ vars.LIVE_REMOTE_HOST }}
+          username: ${{ secrets.REMOTE_USER }}
+          key: ${{ secrets.SSH_PRIVATE_KEY }}
+          port: 22
+          script: |
+            cd ${{ vars.TARGET }}/config
+            crontab crontab.txt
+            echo "Crontab updated successfully!"

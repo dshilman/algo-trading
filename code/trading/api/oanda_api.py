@@ -1,6 +1,9 @@
 import configparser
 import json
 import logging
+from logging import handlers
+from math import log
+import os
 import sys
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -17,6 +20,10 @@ from dom.order import Order
 from utils import utils
 
 logger = logging.getLogger()
+
+class StopTradingEvent(Exception):
+    def __init__(self, message):
+        super().__init__(message)
 
 
 class OandaApi:
@@ -45,31 +52,39 @@ class OandaApi:
         self.session.headers.update(self.SECURE_HEADER)
         self.stop_stream = False
 
-    def get_latest_price_candles(self, pair_name) -> pd.DataFrame:
+    def get_latest_price_candles(self, pair_name, granularity=utils.granularity, count=utils.count) -> pd.DataFrame:
 
         url = f"accounts/{self.account_id}/candles/latest"
         params = dict(
             instrument=pair_name,
-            granularity="S30",
+            granularity=granularity,
             price="MBA",
-            count=utils.ticker_data_size
+            count=count
         )
 
         ok, data = self.__make_request(url, params=params)
 
+        df: pd.DataFrame = pd.DataFrame()
         if ok and 'candles' in data:
-            # logger.info(f"Candles: {data['candles']}")
-            df = self.__convert_to_df(data['candles'])
-            df = df.set_index('time')
-            df.index = df.index.tz_localize(None)
-            return df
+            # logger.debug(f"Latest price candles for {pair_name}:\n{data['candles']}")
+
+            if isinstance(data, dict) and 'candles' in data:
+                df = self.__convert_to_df(data['candles']) # type: ignore
+                df = df.set_index('time')
+                if isinstance(df.index, pd.DatetimeIndex):
+                    df.index = df.index.tz_convert(tz=timezone.utc)
+                # logger.debug(f"Latest price candles for {pair_name}:\n{df}")
+                return df
+            else:
+                # logger.debug("ERROR converting candles to DataFrame", data['candles'])
+                return df
         else:
-            print("ERROR fetch_candles()", params, data)
-            return None
+            logger.error("ERROR fetch_candles()", params, data)
+            return df
 
 
 
-    def get_price_candles(self, pair_name, days = 0, hours = 0, minutes = 0, seconds = 0):
+    def get_price_candles(self, pair_name, days = 0, hours = 0, minutes = 0, seconds = 0, granularity=utils.granularity):
 
         now = datetime.now(tz=timezone.utc)
         now = now - timedelta(seconds=now.second, microseconds=now.microsecond)
@@ -79,7 +94,8 @@ class OandaApi:
 
         if days == 0:
             logger.debug(f"Getting price candles for {pair_name} from {past} to {now}")
-            data_t: pd.DataFrame = self.__fetch_candles(date_f=past, date_t=now, pair_name=pair_name, granularity="S30", price="MBA")
+            data_t: dict = self.__fetch_candles(date_f=past, date_t=now, pair_name=pair_name, granularity=granularity, price="MBA")
+
             df = self.__convert_to_df(data_t)
         else:
             for i in range(0, days):
@@ -88,12 +104,13 @@ class OandaApi:
                 end_d = start_d + timedelta(days=1)
 
                 logger.debug(f"Getting price candles for {pair_name} from {start_d} to {end_d}")
-                data_t: pd.DataFrame = self.__fetch_candles(date_f=start_d, date_t=end_d, pair_name=pair_name, granularity="S30", price="MBA")
+                data_t: dict = self.__fetch_candles(date_f=start_d, date_t=end_d, pair_name=pair_name, granularity=granularity, price="MBA")
                 df_t = self.__convert_to_df(data_t)
                 df = pd.concat([df, df_t])
 
         df = df.set_index('time')
-        df.index = df.index.tz_localize(None)
+        if isinstance(df.index, pd.DatetimeIndex):
+            df.index = df.index.tz_convert(timezone.utc)
 
         return df
 
@@ -111,30 +128,31 @@ class OandaApi:
             )
         )
 
-        if order.sl is not None:
+        if order.trailing_sl is not None:
+            trailingStopLossOnFill = dict(distance=str(order.trailing_sl))
+            data['order']['trailingStopLossOnFill'] = trailingStopLossOnFill # type: ignore
+        elif order.sl is not None:
             stopLossOnFill = dict(price=str(order.sl))
-            data['order']['stopLossOnFill'] = stopLossOnFill
-
+            data['order']['stopLossOnFill'] = stopLossOnFill # type: ignore
         if order.tp is not None:
             takeProfitOnFill = dict(price=str(order.tp))
-            data['order']['takeProfitOnFill'] = takeProfitOnFill
+            data['order']['takeProfitOnFill'] = takeProfitOnFill # type: ignore
 
-        ok, response = self.__make_request(
-            url, verb="post", data=data, code=201)
+        ok, response = self.__make_request(url, verb="post", data=data, code=201)
 
         if ok:
             result = None
-            if 'orderRejectTransaction' in response:
-                result = response.get('orderRejectTransaction')
-            elif 'orderFillTransaction' in response:
-                result = response.get('orderFillTransaction')
-            elif 'orderCreateTransaction' in response:
-                result = response.get('orderCreateTransaction')
+            if "orderRejectTransaction" in response:
+                result = response.get("orderRejectTransaction")
+            elif "orderFillTransaction" in response:
+                result = response.get("orderFillTransaction")
+            elif "orderCreateTransaction" in response:
+                result = response.get("orderCreateTransaction")
             
             return result
         
-        return None
-
+        else:
+            logger.error(f"ERROR in place_order(). status: {ok}, request: {data}, response: {response}")        
 
     def get_position(self, instrument): 
 
@@ -163,41 +181,52 @@ class OandaApi:
         response = self.session.request(url=f"{self.stream_hostname}/{url}", method = "get", params=params, stream=True)
 
         # Handle the streaming response
-        result = self.__handle_response(response, callback, stop)
+        self.__handle_response(response, callback, stop)
 
-        return result
+
     def __on_success(self, **kwargs):
         
-        print(f"Instrument: {kwargs.get('instrument')} | Time: {kwargs.get('time')} | \
+        logger.debug(f"Instrument: {kwargs.get('instrument')} | Time: {kwargs.get('time')} | \
             Bid: {kwargs.get('bid')} | \
-                Ask: {kwargs.get('ask')} | \
-                    Status: {kwargs.get('status')}")
+                Ask: {kwargs.get('ask')}")
+
 
     def __handle_response(self, response, callback, stop):
 
-        count = 0
-        for line in response.iter_lines():
-            if line:
-                data = json.loads(line.decode('utf-8'))
-                # print (data)
-                if data.get("type") == "PRICE":
-                    count += 1
-                    instrument = data["instrument"]
-                    time = data["time"]
-                    bid = float(data["closeoutBid"])
-                    ask = float(data["closeoutAsk"])
-                    status = data["status"]                    
-                    if callback and status:
-                        callback(instrument=instrument, time=time, bid=bid, ask=ask, status=status)
-                    else:
-                        self.__on_success(instrument=instrument, time=time, bid=bid, ask=ask, status=status)
-                
-                    if self.stop_stream or stop is not None and count >= stop:
-                        break
+        try:
+            count = 0
+            for line in response.iter_lines():
+                if line:
+                    data = json.loads(line.decode('utf-8'))
+                    # logger.debug (data)
+                    if data.get("type") == "PRICE":
+                        count += 1
+                        instrument = data["instrument"]
+                        time = data["time"]
+                        if len(data["bids"]) > 0:
+                            bid = float(data["bids"][0]["price"])
+                        else: 
+                            bid = float(data["closeoutBid"])
 
-        return
+                        if len(data["asks"]) > 0:
+                            ask = float(data["asks"][0]["price"])
+                        else: 
+                            ask = float(data["closeoutAsk"])
+
+                        if callback:
+                            callback(instrument=instrument, time=time, bid=bid, ask=ask)
+                        else:
+                            self.__on_success(instrument=instrument, time=time, bid=bid)
+                    
+                        if self.stop_stream or stop is not None and count >= stop:
+                            break
+
+        except StopTradingEvent:
+            logger.info("Stopped Trading")
+
 
     def __make_request(self, url, verb='get', code=200, params=None, data=None, headers=None):
+        
         full_url = f"{self.hostname}/{url}"
 
         if data is not None:
@@ -206,14 +235,11 @@ class OandaApi:
         try:
             response = None
             if verb == "get":
-                response = self.session.get(
-                    full_url, params=params, data=data, headers=headers)
+                response = self.session.get(full_url, params=params, data=data, headers=headers)
             if verb == "post":
-                response = self.session.post(
-                    full_url, params=params, data=data, headers=headers)
+                response = self.session.post(full_url, params=params, data=data, headers=headers)
             if verb == "put":
-                response = self.session.put(
-                    full_url, params=params, data=data, headers=headers)
+                response = self.session.put(full_url, params=params, data=data, headers=headers)
 
             if response == None:
                 return False, {'error': 'verb not found'}
@@ -226,7 +252,7 @@ class OandaApi:
         except Exception as error:
             return False, {'Exception': error}
 
-    def __fetch_candles(self, pair_name, date_f, date_t, granularity="S30", price="MBA") -> pd.DataFrame:
+    def __fetch_candles(self, pair_name, date_f, date_t, granularity=utils.granularity, price="MBA") -> dict:
 
         url = f"instruments/{pair_name}/candles"
         params = dict(
@@ -242,12 +268,12 @@ class OandaApi:
 
         if ok and 'candles' in data:
             # logger.info(f"Candles: {data['candles']}")
-            return data['candles']
+            return data['candles'] # type: ignore
         else:
-            print("ERROR fetch_candles()", params, data)
-            return None
+            logger.debug("ERROR fetch_candles()", params, data)
+            return {}
 
-    def __convert_to_df(self, data):
+    def __convert_to_df(self, data: dict)-> pd.DataFrame:
 
         if data is None:
             return None
@@ -268,19 +294,42 @@ class OandaApi:
             
             for p in prices:
                 if p in candle:
-                    new_dict[f"{p}"] = float(candle[p]["c"])
-                    # if p == 'mid':
-                    #     new_dict[f"{p}_o"] = float(candle[p]["o"])
+                    if p == 'mid':
+                       new_dict["open"] = float(candle[p]["o"])
+                       new_dict["close"] = float(candle[p]["c"])
+                       new_dict["high"] = float(candle[p]["h"])
+                       new_dict["low"] = float(candle[p]["l"])
+                    else:
+                        new_dict[f"{p}"] = float(candle[p]["c"])
+
 
             final_data.append(new_dict)
 
-        df = pd.DataFrame.from_dict(final_data)
-        df.rename(columns={"mid": "close"}, inplace=True)
+        df = pd.DataFrame(final_data)
         return df
 
 if __name__ == "__main__":
     api = OandaApi("../../../config/oanda.cfg")
-    api.stream_prices(instrument="EUR_USD", stop = 5)
-    print ("Done!")
+    logger.setLevel(logging.DEBUG)     
+    formatter = logging.Formatter("%(asctime)s - %(levelname)s - %(message)s", utils.date_format)
+
+    log_dir = os.path.join(os.path.dirname(__file__), "../../../logs/trading")
+    os.makedirs(log_dir, exist_ok=True)
+
+    log_file = os.path.join(log_dir, f"oanda_api.log")
+    log_handler = handlers.RotatingFileHandler(log_file, maxBytes=1024*1024, backupCount=5)
+    log_handler.setFormatter(formatter)
+    logger.addHandler(log_handler)       
+    order = Order(
+            instrument = "EUR_USD",
+            price =1.04876,
+            trade_units = 100,
+            sl_price = utils.convert_perc_to_ls_price(100, 0.0025, 1.04919),
+            trailing_sl = utils.convert_perc_to_pips(100, 0.0025, 1.04919),
+            tp_price = utils.convert_perc_to_tp_price(100, 0.0035, 1.04919)
+        )
+    data = api.place_order(order)
+    logger.debug(data)
+    logger.debug ("Done!")
 
 # python oanda_api.py

@@ -19,7 +19,12 @@ from trading.utils import utils
 
 logger = logging.getLogger()
 
+# Constants
+MAX_BACKUPS = 5
+LOG_MAX_BYTES = 1024 * 1024  # 1MB
+
 class TradingBacktester():
+    """Backtesting framework for trading strategies."""
     
     def __init__(self, conf_file, pairs_file, trading_strategy, days = 33, refresh = False):
         
@@ -33,8 +38,7 @@ class TradingBacktester():
         logger.setLevel(logging.INFO)
         
         log_file = os.path.join("logs", f"{trading_strategy}_{days}.log")
-        logHandler = handlers.RotatingFileHandler(log_file, maxBytes=1024*1024, backupCount=5)
-        # formatter = logging.Formatter('%(asctime)s - %(levelname)s - %(message)s')
+        logHandler = handlers.RotatingFileHandler(log_file, maxBytes=LOG_MAX_BYTES, backupCount=MAX_BACKUPS)
         formatter = logging.Formatter('%(asctime)s - %(levelname)s - %(message)s', utils.date_format)
 
         logHandler.setFormatter(formatter)
@@ -45,40 +49,45 @@ class TradingBacktester():
 
         try:
             modules = strategy.split(sep=".", maxsplit=2)
-            logger.info(f"Loading:{modules[0]} strategy")
+            logger.info(f"Loading: {modules[0]} strategy")
             module = __import__(f"trading.strategies.{modules[0]}", fromlist=[f"{modules[1]}"])
-            logger.info(f"Loading:{modules[1]} class")
+            logger.info(f"Loading: {modules[1]} class")
             class_ = getattr(module, modules[1])
         except Exception as e:            
-            logger.error(f"Strategy not found for {trading_strategy}", e)
+            logger.error(f"Strategy not found for {trading_strategy}")
+            logger.exception(e)
             raise Exception(f"Strategy not found for {trading_strategy}")
 
-        logger.info(f"Running:{class_} strategy")
-        logger.info(f"Strategy Configuration \n + {config.items(trading_strategy)}")
+        logger.info(f"Running: {class_} strategy")
+        logger.info(f"Strategy Configuration:\n{config.items(trading_strategy)}")
 
         self.strategy: TradingStrategyExec  = class_(trading_strategy=trading_strategy, pair_file=pairs_file, api = self.api, unit_test = False)
         self.strategy.backtest = True
     
     def get_history_with_all_prices(self):
-        
-        df: pd.DataFrame = self.api.get_price_candles(self.strategy.instrument, self.days)
-               
+        """Fetch historical price data from API."""        
+        df: pd.DataFrame = self.api.get_price_candles(
+            pair_name=self.strategy.instrument, 
+            days=self.days, 
+            granularity="M5"
+        )
         return df
 
     def get_data(self):
-
-        pcl_file_name = f"../../data/backtest_{self.strategy.instrument}_{self.days}.pcl"
+        """Load or fetch historical data for backtesting."""
+        data_dir = os.path.join(os.path.dirname(__file__), "data")
+        os.makedirs(data_dir, exist_ok=True)
+        pcl_file_name = os.path.join(data_dir, f"backtest_{self.strategy.instrument}_{self.days}.pcl")
+        
         if self.refresh:
             logger.info("Getting data from OANDA API...")                
             df = self.get_history_with_all_prices()
             logger.info(f"Saving data to {pcl_file_name}")
             df.to_pickle(pcl_file_name)
-            # df.to_excel(f"../../data/backtest_{self.strategy.instrument}.xlsx")
         else:
             logger.info(f"Reading data from {pcl_file_name}")
             df = pd.read_pickle(pcl_file_name)
       
-        # df = df.between_time(self.start, self.end)
         return df
 
     def start_trading_backtest(self):
@@ -90,33 +99,37 @@ class TradingBacktester():
             logger.info("Calculating indicators...")
             self.strategy.calc_indicators()
 
-            # try:
-            #     file_path = f"../../data/backtest_{self.strategy.instrument}_{self.days}.xlsx"
-            #     if not os.path.exists(file_path):
-            #        logger.info("Saving indicators to Excel...")
-            #        self.strategy.data.to_excel(file_path)
-            #     else:
-            #         logger.info(f"File: {file_path} already exists")
-            # except Exception as e:
-            #     logger.error("Couldn't wtite to " + f"../../data/backtest_{self.strategy.instrument}_{self.days}.xlsx." + " File is open")
+            excel_file_name = None
+
+            try:
+
+                data_dir = os.path.join(os.path.dirname(__file__), "data")
+                os.makedirs(data_dir, exist_ok=True)
+                excel_file_name = os.path.join(data_dir, f"backtest_{self.strategy.instrument}_{self.days}.xlsx")
+
+                if not os.path.exists(excel_file_name):
+                   logger.info("Saving indicators to Excel...")
+                   df = self.strategy.data.copy()
+                   df.index =  pd.to_datetime(df.index).tz_convert(None)           
+                   df.to_excel(excel_file_name)
+                else:
+                    logger.info(f"File: {excel_file_name} already exists")
+            except Exception as e:
+                    logger.error(f"Couldn't write to {excel_file_name}")
+                    logger.exception(e)
  
  
-            pause_trading = None
+            pause_trading_until = None
 
             logger.info(f"Starting trading for {self.strategy.instrument}...")
             for index, row in self.strategy.data.iterrows():
 
                 self.strategy.set_strategy_indicators(row=row)
                 
-                if pause_trading == None or index > pause_trading:
+                if pause_trading_until == None or index > pause_trading_until:
                     trade_action = self.strategy.determine_trade_action(trading_time=index)
-                                        
-                    if trade_action:
-                        self.strategy.trading_session.open_trade = trade_action.open_trade
-
-                        if trade_action.sl_trade:
-                            logger.debug(f"Pausing trading for 5 minutes at {index}")
-                            pause_trading = index + timedelta(minutes = 1)                        
+                    # if trade_action is not None and trade_action.sl_trade:
+                    #     pause_trading_until = index + timedelta(minutes=5) # type: ignore
         
             logger.info("Finished trading, printing report...")
             self.strategy.trading_session.print_trades()
@@ -136,7 +149,7 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument('trading_strategy', type=str, help='trading_strategy')
 
-    parser.add_argument('--days', type = int, default=33, help='Number of days, numeric only')
+    parser.add_argument('--days', type = int, default=3, help='Number of days, numeric only')
     parser.add_argument('--refresh', choices=['True', 'False', 'true', 'false'], default="False", type = str, help='Refresh data')
     args = parser.parse_args()
 
@@ -156,4 +169,4 @@ if __name__ == "__main__":
     trader.start_trading_backtest()
 
 
-# python trading_bot_backtest.py EUR_USD --refresh True
+# python trading_bot_backtest.py EUR_USD#2 --refresh True

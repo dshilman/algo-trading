@@ -3,9 +3,7 @@ import json
 import logging
 import sys
 from pathlib import Path
-
 import pandas as pd
-from tabulate import tabulate
 
 file = Path(__file__).resolve()
 parent, root = file.parent, file.parents[1]
@@ -15,6 +13,7 @@ from trading.api.oanda_api import OandaApi
 from trading.dom.order import Order
 from trading.dom.trade import Trade_Action
 from trading.dom.trading_session import Trading_Session
+from trading.utils import utils
 
 logger = logging.getLogger()
 
@@ -25,41 +24,45 @@ Go Short (sell) when the bid price is above the high Bollinger Band and close tr
 
 """
 class TradingStrategyBase():
-    def __init__(self, trading_strategy, pair_file, api = None, unit_test = False):
+    def __init__(self, trading_strategy, pair_file, api, unit_test = False):
         super().__init__()
 
         self.api:OandaApi = api
         self.unit_test = unit_test
         self.backtest = False
 
+        self.data: pd.DataFrame = pd.DataFrame()
 
         config = configparser.ConfigParser()  
         config.read(pair_file)
         self.instrument = config.get(trading_strategy, "pair")
         self.SMA = config.getint(trading_strategy, 'SMA')
         self.DEV = config.getfloat(trading_strategy, 'dev')
-        self.trading_volume = config.getint(trading_strategy, 'trading_volume')
+        self.high_rsi = config.getfloat(trading_strategy, 'high_rsi', fallback=70)
+        self.low_rsi = config.getfloat(trading_strategy, 'low_rsi', fallback=30)
+        self.period_short = config.getint(trading_strategy, 'period_short', fallback=15)
         self.trading_std = config.getfloat(trading_strategy, 'trading_std')
-        # self.rsi_high = float(config.get(trading_strategy, 'rsi_high'))
-        # self.rsi_low = float(config.get(trading_strategy, 'rsi_low'))
-        self.rsi_change = config.getfloat(trading_strategy, 'rsi_change')
+        self.trading_price_volatility = config.getfloat(trading_strategy, 'trading_price_volatility')
         self.units_to_trade = config.getint(trading_strategy, 'units_to_trade')
         self.sl_perc = config.getfloat(trading_strategy, 'sl_perc')
+        self.trailing_sl = config.getboolean(trading_strategy, 'trailing_sl', fallback=True)
         self.tp_perc = config.getfloat(trading_strategy, 'tp_perc')
-        self.pause_start = config.get(trading_strategy, 'pause_start')
-        self.pause_end = config.get(trading_strategy, 'pause_end')
+        self.pause_start_est = config.get(trading_strategy, 'pause_start_est')
+        self.pause_end_est = config.get(trading_strategy, 'pause_end_est')
         self.short_trading = config.getboolean(trading_strategy, 'short_trading')
         self.long_trading = config.getboolean(trading_strategy, 'long_trading')
         self.keep_trade_open_time = config.getint(trading_strategy, 'keep_trade_open_time')
-        self.data: pd.DataFrame = None
+        self.trading_spread = config.getfloat(trading_strategy, 'trading_spread', fallback=0)
+        
 
         self.trading_session = Trading_Session(self.instrument)
 
 
-    def create_order(self, trade_action: Trade_Action, sl_perc, tp_perc) -> Order:
+    def create_order(self, trade_action: Trade_Action) -> Order:
         
         tp_price = None
         sl_price = None
+        trailing_sl = None
 
         if trade_action.open_trade:
             
@@ -69,19 +72,20 @@ class TradingStrategyBase():
                 if the price is grater that $100, do not use decimals for stop loss
             """
 
-            # sl_dist = round(trade_action.price * (sl_perc), (4 if trade_action.price < 100 else 0))
-            sl_price = round(trade_action.price - (1 if trade_action.units > 0 else -1) * trade_action.price * (sl_perc + .001), (4 if trade_action.price < 100 else 0))
-
+            if self.trailing_sl:
+                trailing_sl = utils.convert_perc_to_pips(trade_action.units, self.sl_perc, trade_action.price)
+            else:
+                sl_price = utils.convert_perc_to_ls_price(trade_action.units, self.sl_perc, trade_action.price)
                 
-            if tp_perc:
-                tp_price = round(trade_action.price + (1 if trade_action.units > 0 else -1) * trade_action.price * (tp_perc + .001), (4 if trade_action.price < 100 else 0))
+            tp_price = utils.convert_perc_to_tp_price(trade_action.units, self.tp_perc + .002, trade_action.price)
 
 
         order = Order(
-            instrument = trade_action.trading_strategy,
+            instrument = trade_action.instrument,
             price = trade_action.price,
             trade_units = trade_action.units,
             sl_price = sl_price,
+            trailing_sl = trailing_sl,
             tp_price = tp_price
         )
         logger.debug(order)
@@ -96,7 +100,7 @@ class TradingStrategyBase():
             # result = self.api.create_order(order=order)
             result = self.api.place_order(order=order)
             self.report_trade(result)
-            if "rejectReason" in result:               
+            if isinstance(result, dict) and "rejectReason" in result:               
                 error = f"Order was not filled: {result ['type']}, reason: {result['rejectReason']}"
                 logger.error(error)
                 raise Exception(error)
@@ -107,14 +111,10 @@ class TradingStrategyBase():
 
         logger.info("\n" + 100 * "-" + "\n")
         logger.info("")
-        logger.info("\n" + self.data[-8:].to_string(header=True))
+        logger.info("\n" + self.data[-5:].to_string(header=True))
         logger.info("")
         logger.info(json.dumps(order, indent=2))
         logger.info("\n" + 100 * "-" + "\n")
-
-    def terminate(self):
-
-        self.trading_session.print_trades()
 
 
     def __str__(self):

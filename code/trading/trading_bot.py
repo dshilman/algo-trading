@@ -6,22 +6,32 @@ import logging.handlers as handlers
 import os
 import sys
 import threading
-import time
+from requests.exceptions import ChunkedEncodingError
+from time import sleep
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from typing import Optional, Any
 import pandas as pd
+from pytz import utc
 
 
 file = Path(__file__).resolve()
 parent, root = file.parent, file.parents[1]
 sys.path.append(str(root))
 
-from trading.api.oanda_api import OandaApi
+from trading.dom.trade import Trade_Action
+from trading.api.oanda_api import OandaApi, StopTradingEvent
 from trading.strategies.base.strategy_exec import TradingStrategyExec
 from trading.utils import utils
 
 
 logger = logging.getLogger()
+
+# Constants
+MAX_DEQUE_SIZE = utils.ticker_data_size * 900  # 30-second ticks for 5-min candles
+MAX_ITERATIONS = sys.maxsize  # Replaced invalid integer literal
+THREAD_START_DELAY = 5  # seconds
+MAX_ERROR_COUNT = 50
 
 class Trader():
     def __init__(self, conf_file, pair_file, trading_strategy, unit_test = False):
@@ -35,12 +45,8 @@ class Trader():
         config = configparser.ConfigParser()  
         config.read(pair_file)
 
-        # self.days = int(config.get(self.strategy.instrument, 'days'))
-        # self.start = config.get(self.strategy.instrument, 'start')
-        # self.end = config.get(self.strategy.instrument, 'end')
-
-        self.ticker_data_deque = None
-        self.stop_loss_count = 0
+        self.ticker_data_deque = deque(maxlen=MAX_DEQUE_SIZE)
+        self.ticker_data_lock = threading.Lock()  # Thread safety for deque access
         
         class_ = None
         strategy = config.get(trading_strategy, 'strategy')
@@ -57,14 +63,7 @@ class Trader():
 
         logger.info(f"Running:{class_} strategy")
         self.strategy: TradingStrategyExec  = class_(trading_strategy=trading_strategy, pair_file=pair_file, api = self.api, unit_test = unit_test)
-        logger.info(f"Trading Strategy: {self.strategy}")
-
-        today = datetime.now(tz=timezone.utc).date()
-
-        # self.from_dt = datetime.combine(today, datetime.strptime(self.start, '%H:%M:%S').time())
-        # self.to_dt = datetime.combine(today, datetime.strptime(self.end, '%H:%M:%S').time())
-        # if self.to_dt < self.from_dt:
-        #     self.to_dt = self.to_dt + timedelta(days=1)
+        logger.info(f"Strategy Configuration \n + {config.items(trading_strategy)}")
 
         self.terminate = False
 
@@ -81,227 +80,211 @@ class Trader():
 
         formatter = logging.Formatter('%(asctime)s - %(levelname)s - %(message)s', utils.date_format)
 
-        log_file = os.path.join("../../logs/trading", f"{name}_{datetime.now(tz=timezone.utc).strftime('%m-%d')}_app.log")
+        log_dir = os.path.join(os.path.dirname(__file__), "../../logs/trading")
+        os.makedirs(log_dir, exist_ok=True)
+
+        log_file = os.path.join(log_dir, f"{name}_{datetime.now(tz=timezone.utc).strftime('%m-%d')}_app.log")
         log_handler = handlers.RotatingFileHandler(log_file, maxBytes=1024*1024, backupCount=5)
         log_handler.setFormatter(formatter)
         logger.addHandler(log_handler)
 
 
-    def start_trading(self, stop_after = None):
-
+    def start_trading(self, stop_after = sys.maxsize):
+        """Start trading session with streaming and strategy execution threads."""
         logger.info("\n" + 100 * "-")
-        logger.info ("Started New Trading Session")
+        logger.info("Started New Trading Session")
         self.terminate = False
 
-        treads = []
-        # treads.append(threading.Thread(target=self.check_positions, args=(1 * 60,)))
-        # # treads.append(threading.Thread(target=self.check_trading_time, args=(1 * 60,)))
-        treads.append(threading.Thread(target=self.start_streaming, args=(stop_after,)))
-        treads.append(threading.Thread(target=self.refresh_strategy, args=(10,stop_after)))
-
-
-        for t in treads:
-            t.start()
-            time.sleep(5)
+        # Reconcile positions on startup
+        self.reconcile_positions()
         
-        for t in treads:
+        threads = []
+        threads.append(threading.Thread(target=self.start_streaming, args=(), daemon=True))
+        threads.append(threading.Thread(target=self.refresh_strategy, args=(stop_after,), daemon=True))
+
+        for t in threads:
+            t.start()
+            sleep(THREAD_START_DELAY)
+        
+        for t in threads:
             t.join()
 
         self.terminate_session("Finished Trading Session")
 
     
-    def start_streaming(self, stop_after = None):
+    def reset_dequeue(self, candles: pd.DataFrame):
+        """Reset deque with historical candle data. Thread-safe."""
+        with self.ticker_data_lock:
+            self.ticker_data_deque.clear()
+            for index, row in candles.iterrows():
+                self.ticker_data_deque.append((index, row["close"], row["bid"], row["ask"]))    
 
-        # self.ticker_data_deque.extend(self.api.get_latest_price_candles(pair_name=self.strategy.instrument).drop(columns=["mid_o", "volume"]).to_records())
-        candles = self.api.get_latest_price_candles(pair_name=self.strategy.instrument)
-        candles["status"] = "NA"
-        self.ticker_data_deque = deque(maxlen=utils.ticker_data_size * 500, iterable = candles.drop(columns={"volume"}).reset_index().values.tolist())
-        self.streaming = True
-        i: int = 0
+
+    def initializeQueue(self):
+
+        candles = self.api.get_latest_price_candles(
+            pair_name=self.strategy.instrument, 
+            granularity=utils.granularity, 
+            count=utils.count
+        )
+        self.reset_dequeue(candles)
+    
+    def start_streaming(self):
+        """Start streaming price data from API. Handles reconnection on errors."""
+        error_count: int = 0
 
         while not self.terminate:
 
             try:
-                logger.info ("Start Stream")
-                self.api.stream_prices(instrument=self.strategy.instrument, stop = stop_after, callback=self.new_price_ticker)
+                logger.info("Start streaming prices for %s", self.strategy.instrument)
+                self.initializeQueue()  
+                self.streaming = True
+
+                self.api.stream_prices(instrument=self.strategy.instrument, callback=self.new_price_ticker)
+        
+                logger.info("Stopped streaming prices")
                 self.terminate = True
                 break
 
+            # except ChunkedEncodingError as e:
+            #     logger.warning("ChunkedEncodingError - reconnecting: %s", e)
+                
             except Exception as e:
-                logger.error(f"Error in start_streaming")
-                logger.exception(e)
-                i = i + 1
-                if i > 30:
+                logger.error("Error in start_streaming: %s", e)
+                error_count += 1
+                
+                if error_count > MAX_ERROR_COUNT:
+                    logger.error("Too many errors (%d). Stopped streaming prices", error_count)
                     self.terminate = True
                     break
+                    
+                sleep(1)
+
 
     def stop_streaming(self):
-
-        logger.info ("Stop Stream")
+        """Stop streaming prices gracefully."""
+        logger.info("Stop Stream")
         self.api.stop_streaming()
+        
+    def reconcile_positions(self):
+        """Reconcile bot's position tracking with actual broker positions on startup."""
+        try:
+            actual_units = int(self.api.get_position(self.strategy.instrument))
+            if actual_units != 0:
+                logger.warning("Position mismatch detected. Actual: %d, Expected: 0", actual_units)
+                self.strategy.trading_session.have_units = actual_units
+                self.strategy.open_trade = True
+                logger.info("Position reconciled: %d units", actual_units)
+            else:
+                logger.info("Position reconciliation: No open positions")
+        except Exception as e:
+            logger.error("Failed to reconcile positions: %s", e)
+            logger.exception(e)
 
 
-    def check_trading_time(self, refresh = 60):
-        pass
-        # while not self.terminate:
 
-        #     now = datetime.now(tz=timezone.utc)
-        #     logger.debug(f"Check Trading Time: {now}, from: {self.from_dt}, to: {self.to_dt}")
-            
-        #     day = now.weekday()
-        #     hour = now.hour
-        #     if day == 4 and hour >= 19 and not self.strategy.stop_trading:
-        #         logger.info("Friday after Trading Time - Terminating Trading")
-        #         self.strategy.stop_trading = True
-            
-
-            # if self.from_dt - timedelta(minutes=90) <= now <= self.to_dt:
-            #    self.strategy.stop_trading = True
-            # elif not self.from_dt <= now <= self.to_dt:
-            #     logger.info(f"Now: {now}, Trading Time: {self.from_dt} - {self.to_dt}")
-            #     logger.info("Not Trading Time - Terminating Trading")
-            #     self.terminate = True
-            #     self.stop_streaming()
-            #     break
-
-            # time.sleep(refresh)
-
-
-    def refresh_strategy(self, refresh = 10, stop_after=99999999999999999999999999):
-
+    def refresh_strategy(self, stop_after=MAX_ITERATIONS):
+        """Execute trading strategy periodically. Thread-safe."""
         error_counter: int = 0
         exec_counter: int = 0
 
-        while not self.terminate:
-            time.sleep(refresh)
-
-            logger.debug("Refreshing Strategy")
+        while exec_counter < stop_after and not self.terminate:
+            
+            logger.debug("Inside refresh strategy loop")
 
             try:
 
-                ticker_data_df = None
+                trading_time = datetime.now(tz=timezone.utc)
+                logger.debug (f"Refresh Strategy... {trading_time.strftime('%H:%M:%S')}")
 
-                if self.streaming:
+                exec_counter = exec_counter + 1                        
+                # logger.info("")
+                # logger.info(f"Start executing strategy... {exec_counter}")
 
-                    ticker_data_list = list(self.ticker_data_deque)
-                    ticker_data_df = pd.DataFrame(ticker_data_list, columns=["time", "close", "bid", "ask", "status"])
-                    ticker_data_df = ticker_data_df.set_index('time')
-                    ticker_data_df.index = ticker_data_df.index.tz_localize(None)
-                    ticker_data_df = ticker_data_df.resample("30s").last()
-                    ticker_data_df = ticker_data_df.tail(utils.ticker_data_size)
-                    ticker_data_df.dropna(inplace = True)
-                else:
-                    ticker_data_df = self.api.get_latest_price_candles(pair_name=self.strategy.instrument)
+                if not self.streaming:
+                    # logger.info(f"Get candles for {self.strategy.instrument}")
+                    candles = self.api.get_latest_price_candles(pair_name=self.strategy.instrument, granularity=utils.granularity, count=utils.count)
+                    self.reset_dequeue(candles)
 
-                if ticker_data_df.size < utils.ticker_data_size:
-                    logger.info(f"Skip strategy execution, {ticker_data_df.size} ticker data size is too small")
-                    continue
+                # Thread-safe copy of ticker data
+                with self.ticker_data_lock:
+                    ticker_data_list = list(self.ticker_data_deque) 
 
+                ticker_data_df = self.strategy.to_5_min_candles(ticker_data_list, trading_time)
 
-                logger.debug(f"Ticker data: {ticker_data_df}")
-                self.strategy.data = ticker_data_df
-                self.strategy.calc_indicators()                
-                self.strategy.set_strategy_indicators()
-                self.strategy.execute_strategy()
-                exec_counter = exec_counter + 1
+                # logger.info("Excute strategy")
+                self.exec_strategy(ticker_data_df, trading_time)
+           
+                if exec_counter % 100 == 0:
+                    logger.info("\n" + self.strategy.data[-10:].to_string(header=True))
+                    logger.info("")
 
-                if exec_counter % 50 == 0:
-                    logger.info (f"Heartbeat... {exec_counter}")
-                    self.strategy.print_indicators()
-            
-                if stop_after is not None and exec_counter > stop_after:
-                    self.terminate = True
-                    break
-                # try:
-                #     self.strategy.execute_strategy()
-                # except PauseTradingException as e:
-                #     logger.info(f"Caught Stop Loss Error. Continue Traiding...")
-                #     self.stop_loss_count = self.stop_loss_count + 1
-                    # time.sleep(2 * 60 * 60)
-                    
-                    # if self.stop_loss_count > 2:
-                    #     logger.error(f"Stop Loss Count > 2. Terminating Trading")
-                    #     self.terminate = True
-
+                sleep(30)
+ 
             except Exception as e:
                 logger.error("Exception occurred in refresh_strategy")
                 logger.exception(e)
                 error_counter = error_counter + 1                
-                if error_counter > 10:
+                if error_counter > 20:
                     logger.error(f"Too many errors: {error_counter}")
-                    # the next two lines are redundant, but I am leaving them in place
-                    self.terminate = True
                     break
+   
+        self.terminate = True
 
-            # time.sleep(refresh)
+    def exec_strategy(self, ticker_data_df: pd.DataFrame, trading_time: datetime) -> Trade_Action:
+
+        # logger.debug(f"Ticker data: {ticker_data_df}")
+
+        if len(ticker_data_df.index) < utils.ticker_data_size:
+            logger.info(f"Skip strategy execution, {len(ticker_data_df.index)} ticker data size is too small. From: {ticker_data_df.index [0] if len(ticker_data_df.index) > 0 else 'N/A'}, to: {ticker_data_df.index [-1] if len(ticker_data_df.index) > 0 else 'N/A'}")
+            return # type: ignore
+
+        last_candle_time: pd.Timestamp = ticker_data_df.index[-1]
+        if trading_time - last_candle_time > timedelta(seconds=30):
+            logger.info(f"Ticker data is too stale: {last_candle_time.strftime('%H:%M:%S')}, trading time: {trading_time.strftime('%H:%M:%S')}. Try again soon.")
+            return # type: ignore
 
 
-    def check_positions(self, refresh = 300): 
+        self.strategy.data = ticker_data_df
+        self.strategy.calc_indicators()                
+        self.strategy.set_strategy_indicators(ticker_data_df.iloc[-1])
 
-        i: int = 0
-        print_logs: int = 0
+        self.strategy.trading_session.have_units = int(self.api.get_position(instrument = self.strategy.instrument))
+        trade_action = self.strategy.execute_strategy(trading_time)
 
-        while not self.terminate:
-            try:
+        return trade_action
 
-                logger.debug("Check Positions")
-
-                units = self.api.get_position(instrument = self.strategy.instrument)
-                if not units == self.strategy.trading_session.have_units:
-                    self.strategy.trading_session.have_units = units
-
-                if print_logs % 5 == 0:
-                    logger.info(f"Instrument: {self.strategy.instrument}, Units: {units}")
-
-                print_logs = print_logs + 1
-                time.sleep(refresh)
-
-            except Exception as e:
-                logger.error("Exception occurred in check_positions")
-                logger.exception(e)
-                i = i + 1
-                if i > 20:
-                    self.terminate = True
-                    break
-                time.sleep(5)
-        
  
     def new_price_ticker(self, **kwargs):
-
+        """Callback for new price ticks from streaming API. Thread-safe."""
+        if self.terminate:
+            raise StopTradingEvent("Stop Trading")
+        
         instrument = kwargs.get('instrument')
         date_time = kwargs.get('time')
         ask = kwargs.get('ask')
-        # ask_liquidity = kwargs.get('ask_liquidity')
         bid = kwargs.get('bid')
-        # bid_liquidity = kwargs.get('bid_liquidity')
-        status = kwargs.get('status')
-
-        if not (instrument and time and bid and ask and status):
-            logger.error(f"Invalid instrument price values!!!")
-            logger.error(f"Instrument: {instrument} | Time: {date_time} | Bid: {bid} | Ask: {ask} | Status: {status}")
-            return
         
-        logger.debug(f"Instrument: {instrument} | Time: {date_time} | Bid: {bid} | Ask: {ask} | Status: {status}")
+        # logger.debug(f"Instrument: {instrument} | Time: {date_time} | Bid: {bid} | Ask: {ask}")
 
          # 2023-12-19T13:28:35.194571445Z
-        pd_timestamp: pd.Timestamp = pd.to_datetime(date_time).replace(tzinfo=None)
+        if date_time is None:
+            logger.error("date_time is None, cannot convert to pd.Timestamp")
+            return
+
+        pd_timestamp: pd.Timestamp = pd.to_datetime(date_time, utc=True)
         
-        recent_tick = [pd_timestamp, (ask + bid)/2, bid, ask, status]
-        self.ticker_data_deque.append(recent_tick)
-
-        minute: int = pd_timestamp.minute
-        second: int = pd_timestamp.second
-
-        if minute in [0, 15, 30, 45] and second == 0:
-            logger.info(f"Heartbeat: instrument: {self.strategy.instrument} | ask: {ask} | bid: {bid} | status: {status}")
- 
-  
+        recent_tick = (pd_timestamp, (ask + bid)/2, bid, ask) # type: ignore
+        
+        with self.ticker_data_lock:
+            self.ticker_data_deque.append(recent_tick)
+        
         
     def terminate_session(self, cause):
         # self.stop_stream = True
         logger.info (cause)
 
-        self.strategy.terminate()
+        self.strategy.trading_session.print_trades()
 
 
     
@@ -311,18 +294,18 @@ if __name__ == "__main__":
     parser.add_argument('trading_strategy', type=str, help='trading_strategy')
     args = parser.parse_args()
 
-    config_file = os.path.abspath(path="../../config/oanda.cfg")
-    print (f"oanda config file: {config_file}")
+    config_file = os.path.abspath(path="config/oanda.cfg")
+    # print (f"oanda config file: {config_file}")
     if os.path.exists(config_file) == False:
         print(f"Config file does not exist: {config_file}")
         exit(1) 
     
     trader = Trader(
         conf_file=config_file,
-        pair_file="pairs.ini",
+        pair_file="code/trading/pairs.ini",
         trading_strategy=args.trading_strategy,
         unit_test=False
     )
     trader.start_trading()
     
-# python trading_bot.py EUR_USD
+# python trading_bot.py EUR_USD#1

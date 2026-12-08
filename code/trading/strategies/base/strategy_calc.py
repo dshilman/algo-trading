@@ -1,13 +1,13 @@
-from trading.utils.tech_indicators import (
-    count_sma_crossover, calculate_rsi, calculate_slope, calculate_ema)
+from math import log
+
+from trading.utils.tech_indicators import calculate_rsi, predict_next, calculate_slope, compute_price_momentum
 from trading.strategies.base.strategy_base import TradingStrategyBase
 from trading.utils import utils
 import logging
 import sys
-from datetime import datetime, timezone
+from datetime import datetime, timedelta
 from pathlib import Path
 import pandas as pd
-from tabulate import tabulate
 
 file = Path(__file__).resolve()
 parent, root = file.parent, file.parents[1]
@@ -26,264 +26,135 @@ Go Short (sell) when the bid price is above the high Bollinger Band and close tr
 
 class TradingStrategyCalc(TradingStrategyBase):
     def __init__(self, trading_strategy, pair_file, api=None, unit_test=False):
-        super().__init__(trading_strategy=trading_strategy,
-                         pair_file=pair_file, api=api, unit_test=unit_test)
 
-    def add_tickers(self, ticker_df: pd.DataFrame):
+        super().__init__(trading_strategy=trading_strategy,pair_file=pair_file, api=api, unit_test=unit_test)
 
-        # logger.debug(f"Adding tickers to dataframe: {ticker_df}")
+    
+    def to_5_min_candles(self, ticker_data_list, trading_time: datetime) -> pd.DataFrame:
+        """Convert raw ticker data to 5-minute OHLC candles. Optimized for performance."""
+        # Filter raw data to the window
+        cut_off_time = trading_time - timedelta(minutes=utils.ticker_data_size * utils.frequency_min, seconds=trading_time.second)
+        filtered_ticker_data_list = [
+            item for item in ticker_data_list if item[0] > cut_off_time
+        ]
 
-        df = self.data.copy()
-        df = pd.concat([df, ticker_df])
-        df = df.reset_index().drop_duplicates(subset='time', keep='last').set_index('time')
-        self.data = df.tail(self.SMA * 2)
+        # Create initial DataFrame
+        ticker_df = pd.DataFrame(filtered_ticker_data_list, columns=["time", "mid", "bid", "ask"])
+        ticker_df["time"] = pd.to_datetime(ticker_df["time"], utc=True)
+        ticker_df = ticker_df.set_index("time").sort_index()
 
-        # logger.debug("After new tickers:\n" + df.iloc[-1:].to_string(header=True))
+        # Ensure timezone
+        if ticker_df.index.tz is None: # type: ignore
+            ticker_df.index = ticker_df.index.tz_localize("UTC") # type: ignore
+        else:
+            ticker_df.index = ticker_df.index.tz_convert("UTC") # type: ignore
+
+        ticker_df.rename(columns={"mid": "close"}, inplace=True)
+
+        # Optimized: Single resample with aggregation dict
+        df_consolidated = ticker_df.resample(
+            f"{utils.frequency_min}min", 
+            label='right', 
+            closed='right'
+        ).agg({
+            'close': ['first', 'last', 'min', 'max'],
+            'ask': 'last',
+            'bid': 'last'
+        })
+        
+        # Flatten multi-level columns
+        df_consolidated.columns = ['open', 'close', 'low', 'high', 'ask', 'bid']
+        df_consolidated = df_consolidated.sort_index().ffill()
+
+        # Logging
+        # logger.info(
+        #     f"price data queue size: {len(ticker_data_list)}, "
+        #     f"filtered price data size: {len(filtered_ticker_data_list)}, "
+        #     f"ticker data size: {len(df_consolidated.index)}"
+        # )
+
+        return df_consolidated
+
 
     def calc_indicators(self):
 
         df: pd.DataFrame = self.data
 
-        instrument = self.instrument
-
         # DEV = self.DEV
-        std_dev = 2
-        period_long = 200
-        period_short = 30
+        std_dev_long = self.DEV
+        period_long = self.SMA
+        period_short = self.period_short
 
-        # Bollinger Band
         df["close"] = df["close"].fillna(0)
-        df["std_dev"] = df["close"].rolling(period_long).std(numeric_only=True)
-        df["std_dev_mean"] = df["std_dev"].rolling(period_short).mean(numeric_only=True)
-        df["sma_short"] = df["close"].rolling(period_short).mean(numeric_only=True)
-        df["sma_long"] = df["close"].rolling(period_long).mean(numeric_only=True)
-        df['ema_short'] = df["close"].rolling(period_short).apply(lambda x: calculate_ema(S=x))
-        df['ema_short_slope'] = df["ema_short"].rolling(period_short).apply(lambda x: calculate_slope(x))
+        df["price_change"] = df["close"].pct_change()
+        df['predicted'] = df['close'].rolling(window=self.period_short).apply(predict_next)
+        df['predicted_error'] = df['predicted'] - df['close']
+        df["price_volatility"] = ((df["high"] - df["low"]) / ((df["high"] + df["low"]) / 2)).rolling(self.period_short).mean()
 
-        df["bb_lower"] = df["sma_long"] - df["std_dev"] * std_dev
-        df["bb_upper"] = df["sma_long"] + df["std_dev"] * std_dev
+        df["rsi_short"] = df["close"].rolling(period_short).apply(calculate_rsi)
+        df["rsi_short_max"] = df["rsi_short"].rolling(self.period_short).max()
+        df["rsi_short_min"] = df["rsi_short"].rolling(self.period_short).min()
+        # df["rsi_pct_change"] = df["rsi_short"].pct_change()
 
-        df["price_max"] = df["close"].rolling(period_short).max()
-        df["price_min"] = df["close"].rolling(period_short).min()
+        df["sma_long"] = df["close"].rolling(period_long).mean(numeric_only=True).fillna(0)
+        df["std_dev_long"] = df["close"].rolling(period_long).std(numeric_only=True)
+        df["std_dev_short"] = df["close"].rolling(period_short).std(numeric_only=True)
+        df["bb_lower"] = df["sma_long"] - df["std_dev_long"] * std_dev_long
+        df["bb_upper"] = df["sma_long"] + df["std_dev_long"] * std_dev_long
 
-        # Price/Volume Momentum
-        # df["volume_pct_change"] = df["volume"].pct_change()
-        # df["volume_max"] = df["volume"].rolling(period_short).max()
-        # df["price_pct_change"] = df["close"].pct_change()
-        # df["price_pct_max"] = df["price_pct_change"].rolling(period_short).max()
-        # df ["trading_volatility"] = abs(df["price_pct_change"] / df["volume_pct_change"])
-        # df['price_volatility'] =  abs(df['sma_long'] - df["close"]) / df['std_dev']
+        df["ema_short"] = df["close"].ewm(span=period_short, adjust=False).mean().fillna(0)
+        df["ema_short_slope"] = df["ema_short"].rolling(window=self.period_short).apply(calculate_slope)
+        # df["ema_short_slope_min"] = df["ema_short_slope"].rolling(window=self.period_short).min()
+        # df["ema_short_slope_max"] = df["ema_short_slope"].rolling(window=self.period_short).max()
 
-        # Lequidity
-        # df["bid_ask_spread"] = (df["ask"] - df["bid"]) / df["close"]
-        # df["effective_spread"] = (df["ask"] - df["bid"]) / (df["close"] * 2)
-        # df["price_efficiency_short"] = df["close"].rolling(period_short).var()
-        # df["price_efficiency_long"] = df["close"].rolling(period_long).var()
+        df["momentum_short"] = df["close"].rolling(period_short).apply(compute_price_momentum)
+        df["momentum_short_min"] = df["momentum_short"].rolling(period_short).min()
+        df["momentum_short_max"] = df["momentum_short"].rolling(period_short).max()
 
-        # Volatility
-        # df["price_diff"] = df["close"].diff()
-        # df['volatility'] = df['price_diff'].rolling(window=period_short).std()
+        df["momentum_long"] = df["close"].rolling(period_long).apply(compute_price_momentum)
 
-        # MACD
-        # df["ema_long"] = df["close"].rolling(period_long).apply(lambda x: calculate_ema(S=x))
-        # df['ema_long_slope'] = df["ema_long"].rolling(period_long).apply(lambda x: calculate_slope(x))
-
-        # df['ema_short_slope'] = df["ema_short"].rolling(period_short).apply(lambda x: calculate_slope(x))
-
-        # Momentum
-        # df["price_momentum_long"] = df["price_diff"].rolling(period_long).sum()
-        # df["price_momentum_long_min"] = df['price_momentum_long'].rolling(period_long).min()
-        # df["price_momentum_long_max"] = df['price_momentum_long'].rolling(period_long).max()
-
-        # df["price_momentum_short"] = df["price_diff"].rolling(period_short).sum()
-        # df["price_momentum_short_min"] = df["price_momentum_short"].rolling(period_short).min()
-        # df["price_momentum_short_max"] = df["price_momentum_short"].rolling(period_short).max()
-
-
-        # RSI
-        # df["rsi_long"] = df["close"].rolling(period_long).apply(lambda x: calculate_rsi(x, period_long))
-        # df["rsi_long_prev"] = df.rsi_long.shift()
-        # df["rsi_long_max"] = df['rsi_long'].rolling(period_long).max()
-        # df["rsi_long_min"] = df['rsi_long'].rolling(period_long).min()
-
-        df["rsi_short"] = df["close"].rolling(period_short).apply(lambda x: calculate_rsi(x, period_short))
-        # df["rsi_short_prev"] = df["rsi_short"].shift()
-        df["rsi_short_max"] = df["rsi_short"].rolling(period_short).max()
-        df["rsi_short_min"] = df["rsi_short"].rolling(period_short).min()
-        df["rsi_short_pct_change"] = df["rsi_short"].pct_change(fill_method=None)
-        df['rsi_short_ema'] = df["rsi_short"].rolling(period_short).apply(lambda x: calculate_ema(S=x))
-
-        # df["rsi_short_pct_change_max"] = df.rsi_short_pct_change.rolling(period_short).max()
-        # df["rsi_short_pct_change_min"] = df.rsi_short_pct_change.rolling(period_short).min()
-   
-        # df["rsi_diff"] = df.rsi.diff()
-        # df["rsi_momentum_" + str(period)] = df["rsi_diff"].rolling(period).sum()
-        # df["rsi_momentum_" + str(period) + "_max"] = df["rsi_momentum_" + str(period)].rolling(period).max()
-        # df["rsi_momentum_" + str(period) + "_min"] = df["rsi_momentum_" + str(period)].rolling(period).min()
-
-        # df['rsi_ema'] = df["rsi"].rolling(period).apply(lambda x: calculate_ema(S = x, span = period))
-        # df['rsi_ema_slope'] = df["rsi_ema"].rolling(period).apply(lambda x: calculate_slope(x))
-        # df["rsi_ema_slope_max"] = df['rsi_ema_slope'].rolling(period).max()
-        # df["rsi_ema_slope_min"] = df['rsi_ema_slope'].rolling(period).min()
-
-        # df["greater_sma"] = df["sma_long"] - df["close"]
-        # df["greater_sma"] = df["greater_sma"].apply(lambda x: 1 if x > 0 else -1 if x < 0 else 0)
-        # df["sma_crossover"] = df["greater_sma"].rolling(period_short).apply(lambda x: count_sma_crossover(x))
-
-        # df.drop(columns=["greater_sma"], inplace=True)
-
-        
         if self.unit_test:
             logger.info("\n" + df.tail(10).to_string(header=True))
 
         self.data = df
 
-    def set_strategy_indicators(self, row: pd.Series = None):  # type: ignore
+    def set_strategy_indicators(self, row: pd.Series):  # type: ignore
 
         logger.debug("Setting strategy indicators")
 
         if row is None:
             row = self.data.iloc[-1]
-    
+
+        self.price = row["close"]
+        self.price_change = row["price_change"]
+        self.price_open = row["open"]
+        self.price_low = row["low"]
+        self.price_high = row["high"]
+        self.price_volatility = row["price_volatility"] 
         self.ask = row["ask"]
         self.bid = row["bid"]
-        self.price = row["close"]
-        self.price_max = row["price_max"]
-        self.price_min = row["price_min"]
-        # self.price_volatility = row['price_volatility']
-        # self.trading_volatility = row['trading_volatility']
-        # self.price_efficiency_long = row['price_efficiency_long']
-        self.price_std = row['std_dev']
-        self.std_dev_mean = row["std_dev_mean"]
-        # self.price_std_mean = row['price_std_mean']
-
-        # MACD
-        # self.ema_long = row["ema_long"]
-
-        # Bollinger Band
-        self.sma_short = row['sma_short']
-        self.sma_long = row['sma_long']
-
-        self.bb_low = row['bb_lower']
-        self.bb_high = row['bb_upper']
-
-        # self.price_sma_long_slope = row["sma_long_slope"]
-        # self.price_ema_long_slope = row["ema_long_slope"]
-        self.ema_short = row["ema_short"]
-        self.ema_short_slope = row["ema_short_slope"]
-        # self.price_ema_short_slope_max = row["ema_short_slope_max"]
-        # self.price_ema_short_slope_min = row["ema_short_slope_min"]
-
-        # Momentum
-        # self.price_momentum_long = row["price_momentum_long"]
-        # self.price_momentum_long_min = row["price_momentum_long_min"]
-        # self.price_momentum_long_max = row["price_momentum_long_max"]
-
-        
-        # self.price_momentum_short = row["price_momentum_short"]
-        # self.price_momentum_long = row["price_momentum_long"]
-        # self.price_momentum_short_min = row["price_momentum_short_min"]
-        # self.price_momentum_short_max = row["price_momentum_short_max"]
-        
-        # self.price_momentum_short_mean = row["price_momentum_short_mean"]
-        
-
-        # RSI
-        # self.rsi_long = round(row["rsi_long"], 4)
-        # self.rsi_long_prev = round(row["rsi_long_prev"], 4)
-        # self.rsi_long_max = round(row["rsi_long_max"], 4)
-        # self.rsi_long_min = round(row["rsi_long_min"], 4)
+        self.predicted = row["predicted"]
+        self.predicted_error = row["predicted_error"]
+        self.std_dev_long = row["std_dev_long"]
+        self.std_dev_short = row["std_dev_short"]
 
         self.rsi_short = round(row["rsi_short"], 4)
-        # self.rsi_short_prev = round(row["rsi_short_prev"], 4)
-        self.rsi_short_pct_change = row["rsi_short_pct_change"]
-        # self.rsi_short_pct_change_max = row["rsi_short_pct_change_max"]
-        # self.rsi_short_pct_change_min = row["rsi_short_pct_change_min"]
         self.rsi_short_max = round(row["rsi_short_max"], 4)
         self.rsi_short_min = round(row["rsi_short_min"], 4)
-        self.rsi_short_ema = row["rsi_short_ema"]
-
+        # self.rsi_pct_change = round(row["rsi_pct_change"], 4)
         
-        # Volume Momentum
-        # self.volume_momentum_short = row ["volume_momentum_short"]
-        # self.volume_momentum_long = row ["volume_momentum_long"]
-        # self.volume = row ["volume"]
-        # self.volume_pct_change = row ["volume_pct_change"]
-        # self.volume_max = row ["volume_max"]
+        
+        self.sma_long = row["sma_long"]
+        self.bb_low = row["bb_lower"]
+        self.bb_high = row["bb_upper"]
 
+        self.ema_short = row["ema_short"]
+        self.ema_short_slope = row["ema_short_slope"]
+        # self.ema_short_slope_min = row["ema_short_slope_min"]
+        # self.ema_short_slope_max = row["ema_short_slope_max"]
 
-        # self.sma_crossover = row ["sma_crossover"]
+        self.momentum_short = row["momentum_short"]
+        self.momentum_short_min = row["momentum_short_min"]
+        self.momentum_short_max = row["momentum_short_max"]
 
-        self.trading = True
-        if not self.backtest and "status" in row:
-            self.trading = row["status"] == "tradeable"
-
-       
-       
-    def print_indicators(self):
-
-        logger.info("\n" + self.data.tail(5).to_string(header=True))
-        # price_data = [[self.ask, self.bid, self.price, round(self.price_std, 6)]]
-        # price_headers = ["ASK PRICE", "BID PRICE", "MID PRICE", "PRICE STD"]
-        # logger.info("\n" + tabulate(price_data, headers=price_headers) + "\n")
-
-        # logger.debug("*********** MACD and BOLLINGER *************")
-        # macd_bb_data = [[self.price_ema_short, self.sma_long, self.bb_low, self.bb_high]]
-        # macd_bb_headers = ["EMA SHORT", "SMA LONG", "BB_LOW", "BB_HIGH"]
-        # logger.debug("\n" + tabulate(macd_bb_data, headers=macd_bb_headers) + "\n")
-
-        # logger.debug("*********** MOMENTUM *************")
-        # momentum_data = [[self.price_momentum_short]]
-        # momentum_headers = ["PRICE MOMENTUME SHORT"]
-        # logger.debug("\n" + tabulate(momentum_data, headers=momentum_headers) + "\n")
-
-        # logger.debug("*********** RSI *************")
-        # rsi_data = [[self.rsi_short, self.rsi_short_min, self.rsi_short_max]]
-        # rsi_headers = ["RSI SHORT", "RSI SHORT MIN", "RSI SHORT MAX"]
-        # logger.debug("\n" + tabulate(rsi_data, headers=rsi_headers) + "\n")
-
-        # logger.debug("*********** VOLUME *************")
-        # volume_momentume_data = [[self.volume, self.volume_pct_change, self.volume_max]]
-        # volume_momentume_headers = ["VOLUME", "VOLUME % CHANGE", "VOLUME MAX"]
-        # logger.debug("\n" + tabulate(volume_momentume_data, headers=volume_momentume_headers) + "\n")
-
-
-    def get_open_trade_price(self):
-
-        have_units = self.trading_session.have_units
-
-        if have_units != 0 and len(self.trading_session.trades) > 0:
-            open_trade_price = self.trading_session.trades[-1][5]
-
-            return open_trade_price
-
-        return None
-
-    def is_trading_time(self, date_time) -> bool:
-
-        logger.debug(f"Date time: {date_time}")
-
-        day = date_time.weekday()
-        hour = date_time.hour
-
-        if day == 4 and hour >= 20:
-            return False
-
-        pause_from_dt = datetime.combine(date_time, datetime.strptime(self.pause_start, '%H:%M:%S').time())
-        pause_to_dt = datetime.combine(date_time, datetime.strptime(self.pause_end, '%H:%M:%S').time())
-
-        if pause_from_dt < date_time < pause_to_dt:
-            return False
-
-        return True
-
-    def get_last_trade_time(self):
-
-        date_time = None
-
-        if len(self.trading_session.trades) > 0:
-            date_time_s = self.trading_session.trades[-1][0]
-            date_time = datetime.strptime(date_time_s, utils.date_format).replace(tzinfo=None)
-
-        return date_time
-
+        self.momentum_long = row["momentum_long"]
